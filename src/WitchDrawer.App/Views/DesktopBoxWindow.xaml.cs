@@ -10,6 +10,7 @@ using System.Windows.Media.Animation;
 using System.Windows.Threading;
 using WitchDrawer.App.Infrastructure;
 using WitchDrawer.App.ViewModels;
+using WitchDrawer.Native.Shell;
 using WitchDrawer.Native.Windows;
 
 namespace WitchDrawer.App.Views;
@@ -39,6 +40,7 @@ public partial class DesktopBoxWindow : Window
     private double _drawerResizeStartHeight;
     private NativePoint _drawerResizeStartCursor;
     private bool _suppressDrawerItemClick;
+    private ShellContextMenu? _activeContextMenu;
 
     internal sealed class DesktopBoxDragPayload(Guid dragId, Guid itemId, Guid sourceBoxId)
     {
@@ -675,6 +677,24 @@ public partial class DesktopBoxWindow : Window
             // Win+D / Show Desktop normally minimizes top-level windows. A desktop
             // box is desktop furniture, so consume the minimize command.
             handled = true;
+        }
+
+        if (_activeContextMenu is not null
+            && (message == ShellContextMenu.MenuMessageCommand
+                || message == ShellContextMenu.MenuMessageInitMenuPopup
+                || message == ShellContextMenu.MenuMessageDrawItem
+                || message == ShellContextMenu.MenuMessageMeasureItem))
+        {
+            var result = nint.Zero;
+            if (_activeContextMenu.HandleMenuMessage(
+                    unchecked((uint)message),
+                    wordParameter,
+                    longParameter,
+                    ref result))
+            {
+                handled = true;
+                return result;
+            }
         }
 
         return nint.Zero;
@@ -1856,6 +1876,93 @@ public partial class DesktopBoxWindow : Window
         if (TryGetDrawerItem(e.OriginalSource, out var drawerItem))
         {
             await ViewModel.OpenItemCommand.ExecuteAsync(drawerItem);
+        }
+    }
+
+    private void OnIconPreviewMouseRightButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        // 主网格/映射列表：右键对象是 ListBox 里的项。
+        if (!TryGetDrawerItem(e.OriginalSource, out var drawerItem))
+        {
+            return;
+        }
+
+        e.Handled = true;
+        SelectItem(drawerItem.Id);
+        ShowContextMenuForItem(drawerItem, e);
+    }
+
+    private void OnDrawerCoverIconMouseRightButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        // 抽屉折叠封面磁贴：DataContext 是 DrawerCoverTileViewModel，真正的项在 Item。
+        // 仅对「有项目」的磁贴响应；「展开抽屉」磁贴（IsExpandTile）无 Item，忽略。
+        if (sender is not Button { DataContext: DrawerCoverTileViewModel { Item: not null } tile })
+        {
+            return;
+        }
+
+        e.Handled = true;
+        SelectCoverTile(tile);
+        ShowContextMenuForItem(tile.Item, e);
+    }
+
+    private void OnDrawerSecondaryIconMouseRightButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        // 抽屉展开后的二级弹窗磁贴：DataContext 就是 DrawerItemViewModel。
+        if (sender is not Button { DataContext: DrawerItemViewModel item })
+        {
+            return;
+        }
+
+        e.Handled = true;
+        ShowContextMenuForItem(item, e);
+    }
+
+    /// <summary>
+    /// 为指定收纳项弹出与桌面一致的原生右键菜单（打开/打开方式/属性/以管理员身份运行等）。
+    /// 内部处理源文件失效提示、菜单弹出与执行失败的反馈。屏幕坐标取自鼠标当前位置。
+    /// </summary>
+    private void ShowContextMenuForItem(DrawerItemViewModel drawerItem, MouseButtonEventArgs e)
+    {
+        ClearPendingIconDrag();
+
+        var path = drawerItem.PathLabel;
+        if (string.IsNullOrWhiteSpace(path)
+            || (!File.Exists(path) && !Directory.Exists(path)))
+        {
+            // 源文件已失效（被外部删除/移动）：不弹空菜单，给轻提示。
+            ViewModel.ShowFileMissingNotice(drawerItem);
+            return;
+        }
+
+        var ownerHandle = NativeHandle;
+        if (ownerHandle == nint.Zero)
+        {
+            return;
+        }
+
+        // 用 GetCursorPos 拿物理屏幕坐标（TrackPopupMenu 需要的是屏幕像素坐标，
+        // 不受 WPF DIP/DPI 缩放和多显示器坐标空间影响；e.GetPosition(null) 会导致菜单错位）。
+        if (!NativeCursor.TryGetCursorPos(out var screenX, out var screenY))
+        {
+            return;
+        }
+
+        ShellContextMenu? menu = null;
+        try
+        {
+            menu = ShellContextMenu.CreateForPath(path);
+            _activeContextMenu = menu;
+            menu.Show(ownerHandle, screenX, screenY);
+        }
+        catch (Exception exception)
+        {
+            ViewModel.ShowContextMenuFailure(drawerItem, exception);
+        }
+        finally
+        {
+            _activeContextMenu = null;
+            menu?.Dispose();
         }
     }
 
